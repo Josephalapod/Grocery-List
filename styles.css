@@ -1225,3 +1225,55 @@ body.dark .sync-error { color: #FFB4A8; background: #3A1E1C; }
 .sync-members li:last-child { border-bottom: none; }
 .sync-you { color: var(--text-muted); font-size: 12px; }
 .sync-email { width: 100%; font-size: 12px; color: var(--text-muted); }
+
+/* ---------- Recipe card edit button ---------- */
+.recipe-edit {
+  background: none; border: none; color: var(--text-muted); font-size: 16px;
+  width: 32px; height: 32px; border-radius: 8px; cursor: pointer; flex-shrink: 0;
+}
+.recipe-edit:active { background: var(--bg); }
+.recipe-add-links { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; }
+
+/* ---------- Recipe review sheet ---------- */
+.review-sheet { max-height: 92dvh; }
+.rv-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.rv-title { font-size: 18px; font-weight: 700; color: var(--text); }
+.rv-domain { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rv-sub { font-size: 12px; color: var(--text-muted); line-height: 1.4; margin: 8px 0 10px; }
+.rv-meta { display: flex; gap: 8px; margin-top: 10px; }
+.rv-title-in { flex: 1; font-weight: 600; }
+.rv-serv-in { width: 84px; flex: 0 0 84px; text-align: center; }
+.rv-loading { display: flex; align-items: center; gap: 12px; padding: 26px 4px; color: var(--text); font-size: 14px; }
+.rv-spinner {
+  width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+  border: 3px solid var(--border); border-top-color: #2D6A2E; animation: rvspin 0.8s linear infinite;
+}
+@keyframes rvspin { to { transform: rotate(360deg); } }
+.rv-paste {
+  width: 100%; min-height: 200px; border: 1.5px solid var(--border); background: var(--bg); color: var(--text);
+  font-family: 'DM Sans', sans-serif; font-size: 14px; line-height: 1.6; padding: 10px 12px;
+  border-radius: 10px; resize: vertical; -webkit-appearance: none;
+}
+.rv-paste:focus { outline: none; border-color: #999; }
+.rv-list { border-top: 1px solid var(--border); }
+.rv-row { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.rv-row.skipped .rv-main { opacity: 0.45; }
+.rv-row.skipped .rv-name { text-decoration: line-through; }
+.rv-check { width: 20px; height: 20px; margin-top: 9px; flex-shrink: 0; accent-color: #2D6A2E; }
+.rv-main { flex: 1; min-width: 0; }
+.rv-line1 { display: flex; gap: 6px; }
+.rv-name, .rv-qty, .rv-cat {
+  border: 1.5px solid var(--border); background: var(--bg); color: var(--text);
+  font-family: 'DM Sans', sans-serif; border-radius: 8px; -webkit-appearance: none;
+}
+.rv-name { flex: 1; min-width: 0; font-size: 15px; padding: 7px 9px; }
+.rv-qty { width: 78px; flex: 0 0 78px; font-size: 13px; padding: 7px 6px; text-align: center; }
+.rv-name:focus, .rv-qty:focus, .rv-cat:focus { outline: none; border-color: #999; }
+.rv-line2 { display: flex; gap: 8px; align-items: center; margin-top: 5px; min-width: 0; }
+.rv-cat { font-size: 12px; padding: 4px 6px; flex-shrink: 0; max-width: 46%; -webkit-appearance: auto; }
+.rv-raw { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font-style: italic; }
+.rv-link {
+  display: block; background: none; border: none; color: #5C6BC0; font-size: 13px; font-weight: 600;
+  padding: 10px 0 2px; cursor: pointer; font-family: 'DM Sans', sans-serif;
+}
+body.dark .rv-name, body.dark .rv-qty, body.dark .rv-cat, body.dark .rv-paste { background: #26282E; border-color: #3A3D44; }

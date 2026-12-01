@@ -1,4 +1,4 @@
-const APP_VERSION = 'v1.7.0';
+const APP_VERSION = 'v1.8.1';
 
 const CATEGORIES = [
   { id: 'produce', name: 'Produce', color: '#3B9E3F', defaults: ['Bananas', 'Apples', 'Spinach', 'Tomatoes', 'Onions'] },
@@ -35,7 +35,9 @@ function loadSettings() {
   if (!s.categoryOverrides || typeof s.categoryOverrides !== 'object') s.categoryOverrides = {};  // normKey → category id
   if (!s.nameOverrides || typeof s.nameOverrides !== 'object') s.nameOverrides = {};          // normKey → display name
   if (!Array.isArray(s.staples)) s.staples = [];
-  if (!s.purchaseOverrides || typeof s.purchaseOverrides !== 'object') s.purchaseOverrides = {};   // normKey → what to buy                                               // normKeys auto-checked from recipes
+  if (!s.purchaseOverrides || typeof s.purchaseOverrides !== 'object') s.purchaseOverrides = {};
+  if (!s.parseFixes || typeof s.parseFixes !== 'object') s.parseFixes = {};                       // parsed name → corrected name
+  if (s.reviewRecipes === undefined) s.reviewRecipes = true;   // normKey → what to buy                                               // normKeys auto-checked from recipes
   return s;
 }
 
@@ -184,6 +186,408 @@ function getDomain(url) {
   }
 }
 
+// ============================================================
+// RECIPE IMPORT — fetch, parse, review
+// ============================================================
+// Every saved ingredient keeps the original line from the site (`raw`), plus any
+// corrections made on the review screen (`fix`). Parser improvements re-run on `raw`,
+// then the corrections are re-applied, so fixes to the parser reach old recipes too.
+
+function normalizeRecipeUrl(u) {
+  u = String(u || '').trim();
+  if (!u) return '';
+  return /^https?:\/\//i.test(u) ? u : 'https://' + u;
+}
+
+// Parse one original line into an ingredient, applying the user's corrections
+function ingredientFromRaw(raw, fix) {
+  raw = String(raw || '').replace(/\s+/g, ' ').trim();
+  const p = parseIngredientString(raw);
+  let name = p.name || '';
+  let qty = p.qty ? formatQtyString(p.qty) : '';
+  // Name corrections the user made on earlier recipes ("c. ketchup" → "ketchup")
+  const learned = settings.parseFixes && settings.parseFixes[name.toLowerCase()];
+  if (learned) name = learned;
+  let skip = !name || name.length < 2 || shouldExcludeIngredient(name) || isJustUnit(name);
+  let category = name ? categorizeIngredient(name, qty) : 'pantry';
+  // "1 tbsp chopped parsley" is fresh even though it's measured by the spoon
+  if (category === 'pantry' && /^(parsley|cilantro|basil|mint|dill|chives?|rosemary|thyme|sage|oregano|tarragon)$/i.test(name)
+      && /\b(fresh|chopped|minced|torn|leaves|sprigs?|finely)\b/i.test(raw) && !/\bdried\b/i.test(raw)) {
+    category = 'produce';
+  }
+  const ing = { raw, name, qty, category, skip };
+  if (fix && typeof fix === 'object' && Object.keys(fix).length) {
+    if (typeof fix.name === 'string' && fix.name) ing.name = fix.name;
+    if (typeof fix.qty === 'string') ing.qty = fix.qty;
+    if (fix.category) ing.category = fix.category;
+    if (typeof fix.skip === 'boolean') ing.skip = fix.skip;
+    ing.fix = fix;
+  }
+  return ing;
+}
+
+function linesToIngredients(lines) {
+  return (lines || [])
+    .map(l => decodeEntities(String(l || '')).replace(/^[\s•\-*▢☐□✓·]+/, '').trim())
+    .filter(l => l.length > 1 && !/^(for the|for )[^,]*:$/i.test(l) && !/:$/.test(l))
+    .map(l => ingredientFromRaw(l));
+}
+
+// Find a recipe in a page's HTML: JSON-LD first, then common recipe-plugin markup
+function recipeFromHtml(html) {
+  if (!html || typeof html !== 'string') return null;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  let data = null;
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach(el => {
+    if (data) return;
+    const txt = el.textContent || '';
+    let parsed = null;
+    try { parsed = JSON.parse(txt); }
+    catch (e) { try { parsed = JSON.parse(txt.replace(/[\u0000-\u001F]+/g, ' ')); } catch (e2) {} }
+    if (!parsed) return;
+    const found = findRecipeInJsonLd(parsed);
+    if (found && found.ingredients && found.ingredients.length) data = found;
+  });
+  if (!data) data = extractFromHtml(doc);
+  if (!data || !data.ingredients || !data.ingredients.length) return null;
+  if (!data.title) {
+    const og = doc.querySelector('meta[property="og:title"]');
+    data.title = (og && og.getAttribute('content')) || (doc.querySelector('title') || {}).textContent || '';
+  }
+  data.title = decodeEntities(String(data.title || '')).replace(/\s+/g, ' ').trim();
+  return data;
+}
+
+// Returns { title, ingredients: [original lines], servings } or null
+async function fetchRecipeFromUrl(url, onStatus) {
+  const say = (m) => { try { onStatus && onStatus(m); } catch (e) {} };
+  const timed = (ms) => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined;
+
+  // 1. Your own recipe proxy (Cloudflare Worker) — most reliable when set up
+  if (window.RECIPE_PROXY) {
+    try {
+      say('Fetching recipe…');
+      const r = await fetch(`${window.RECIPE_PROXY.replace(/\/$/, '')}/?url=${encodeURIComponent(url)}`, { signal: timed(25000) });
+      if (r.ok) {
+        const j = await r.json();
+        if (j.recipe && Array.isArray(j.recipe.ingredients) && j.recipe.ingredients.length) {
+          return { title: j.recipe.title || '', ingredients: j.recipe.ingredients, servings: parseServings(j.recipe.servings) };
+        }
+        if (j.html) { const res = recipeFromHtml(j.html); if (res) return res; }
+        if (j.markdown) { const res = extractFromMarkdown(j.markdown); if (res && res.ingredients.length) return res; }
+      }
+    } catch (e) { /* fall through to public proxies */ }
+  }
+
+  // 2. Public proxies — keep going until one actually yields a recipe
+  const proxies = [
+    { url: u => `https://r.jina.ai/${u}`, type: 'html', headers: { 'X-Return-Format': 'html' } },
+    { url: u => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`, type: 'html' },
+    { url: u => `https://corsproxy.io/?url=${encodeURIComponent(u)}`, type: 'html' },
+    { url: u => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, type: 'html' },
+    { url: u => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`, type: 'json' },
+    { url: u => `https://r.jina.ai/${u}`, type: 'md', headers: { 'X-Return-Format': 'markdown' } },
+  ];
+  for (let i = 0; i < proxies.length; i++) {
+    const p = proxies[i];
+    say(i === 0 ? 'Fetching recipe…' : `Trying another way (${i + 1} of ${proxies.length})…`);
+    try {
+      const resp = await fetch(p.url(url), { signal: timed(15000), headers: p.headers || {} });
+      if (!resp.ok) continue;
+      let text = await resp.text();
+      if (p.type === 'json') { try { text = JSON.parse(text).contents || ''; } catch (e) { continue; } }
+      if (p.type === 'md') {
+        const res = extractFromMarkdown(text);
+        if (res && res.ingredients && res.ingredients.length) return res;
+        continue;
+      }
+      if (text && text.length > 500) {
+        const res = recipeFromHtml(text);
+        if (res) return res;
+      }
+    } catch (e) { /* next */ }
+  }
+  return null;
+}
+
+function addRecipeDirect({ title, url, servings, ings }) {
+  recipes.push({
+    title: title || 'Untitled Recipe',
+    url: url || '',
+    id: uid(),
+    active: true,
+    ingredients: ings.map(storedIngredient),
+    servings: servings || null,
+    scale: 1,
+  });
+  saveRecipes();
+  rebuildGroceryList();
+  renderRecipes();
+  render();
+}
+
+// What gets saved for one ingredient
+function storedIngredient(i) {
+  const o = { name: i.name || '', qty: i.qty || '', category: i.category || 'pantry' };
+  if (i.raw) o.raw = i.raw;
+  if (i.skip) o.skip = true;
+  if (i.fix && Object.keys(i.fix).length) o.fix = i.fix;
+  return o;
+}
+
+async function startAddRecipe(rawUrl) {
+  const url = normalizeRecipeUrl(rawUrl);
+  if (!url) return;
+  const existing = recipes.find(r => r.url === url);
+  if (existing) { showToast('Already saved — opening it'); openRecipeEditor(existing); return; }
+  const reviewOn = settings.reviewRecipes !== false;
+  const token = {};
+  if (reviewOn) openReview({ mode: 'new', state: 'loading', url, title: '', servings: null, ings: [], status: 'Fetching recipe…', token });
+  else showToast('Fetching recipe…');
+
+  const res = await fetchRecipeFromUrl(url, (m) => { if (review && review.token === token) { review.status = m; renderReview(); } });
+
+  if (reviewOn && (!review || review.token !== token)) return;   // cancelled while loading
+  if (!res) {
+    if (reviewOn) { review.state = 'failed'; renderReview(); }
+    else openReview({ mode: 'new', state: 'failed', url, title: '', servings: null, ings: [], token });
+    return;
+  }
+  const ings = linesToIngredients(res.ingredients);
+  if (reviewOn) {
+    Object.assign(review, { state: 'ready', title: res.title || '', servings: res.servings || null, ings });
+    renderReview();
+  } else {
+    addRecipeDirect({ title: res.title, url, servings: res.servings, ings });
+    showToast(`Added "${res.title || 'recipe'}" — ${ings.filter(i => !i.skip).length} ingredients`);
+  }
+}
+
+function openRecipeEditor(recipe) {
+  const ings = (recipe.ingredients || []).map(i =>
+    i.raw ? ingredientFromRaw(i.raw, i.fix) : { name: i.name, qty: i.qty, category: i.category, skip: !!i.skip });
+  openReview({ mode: 'edit', recipeId: recipe.id, state: 'ready', url: recipe.url, title: recipe.title, servings: recipe.servings || null, ings });
+}
+
+// ---------- review sheet ----------
+var review = null;
+
+function openReview(r) {
+  review = r;
+  renderReview();
+  document.getElementById('reviewOverlay').classList.add('open');
+  document.getElementById('reviewSheet').classList.add('open');
+}
+function closeReview() {
+  review = null;
+  document.getElementById('reviewOverlay').classList.remove('open');
+  document.getElementById('reviewSheet').classList.remove('open');
+}
+
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function renderReview() {
+  const body = document.getElementById('reviewBody');
+  if (!body || !review) return;
+  const r = review;
+  const domain = r.url ? getDomain(r.url) : '';
+  let html = '';
+
+  if (r.state === 'loading') {
+    html = `
+      <div class="rv-head"><div class="rv-title">Getting recipe…</div></div>
+      <p class="rv-sub">${escHtml(domain)}</p>
+      <div class="rv-loading"><div class="rv-spinner"></div><span>${escHtml(r.status || 'Fetching recipe…')}</span></div>
+      <div class="sheet-btns"><button class="btn-cancel" data-act="cancel">Cancel</button></div>`;
+  } else if (r.state === 'failed' || r.state === 'paste') {
+    const failed = r.state === 'failed';
+    html = `
+      <div class="rv-head"><div class="rv-title">${failed ? 'Couldn’t read this site' : 'Paste ingredients'}</div></div>
+      ${failed ? `<p class="rv-sub">${escHtml(domain)} blocked every way the app tried to fetch it. Open the recipe, copy its ingredient list, and paste it here — one ingredient per line.</p>` : '<p class="rv-sub">Copy the ingredient list from any recipe and paste it here, one ingredient per line.</p>'}
+      <label class="sheet-label">Recipe name</label>
+      <input class="sheet-input" data-f="title" value="${escHtml(r.title)}" placeholder="e.g. Chicken Fajitas">
+      <label class="sheet-label">Ingredients</label>
+      <textarea class="rv-paste" data-f="paste" placeholder="1 lb chicken breast&#10;2 tbsp olive oil&#10;1 red bell pepper, sliced">${escHtml(r.pasteText || '')}</textarea>
+      <div class="sheet-btns">
+        <button class="btn-cancel" data-act="cancel">Cancel</button>
+        ${failed && r.url ? '<button class="btn-cancel" data-act="retry">Try again</button>' : ''}
+        <button class="sheet-save" data-act="parse">Read ingredients</button>
+      </div>`;
+  } else {
+    const included = r.ings.filter(i => !i.skip && i.name).length;
+    const catOpts = (sel) => CATEGORIES.map(c => `<option value="${c.id}"${c.id === sel ? ' selected' : ''}>${escHtml(c.name)}</option>`).join('');
+    html = `
+      <div class="rv-head">
+        <div class="rv-title">${r.mode === 'edit' ? 'Edit recipe' : 'Review recipe'}</div>
+        ${domain ? `<span class="rv-domain">${escHtml(domain)}</span>` : ''}
+      </div>
+      <div class="rv-meta">
+        <input class="sheet-input rv-title-in" data-f="title" value="${escHtml(r.title)}" placeholder="Recipe name">
+        <input class="sheet-input rv-serv-in" data-f="servings" inputmode="numeric" value="${r.servings ? escHtml(r.servings) : ''}" placeholder="Serves">
+      </div>
+      <p class="rv-sub">${included} of ${r.ings.length} ingredients will go on the list. Tap a name, amount, or aisle to fix it — the app remembers name and aisle fixes for future recipes.</p>
+      <div class="rv-list">
+        ${r.ings.map((i, idx) => `
+          <div class="rv-row${i.skip ? ' skipped' : ''}" data-i="${idx}">
+            <input type="checkbox" class="rv-check" data-i="${idx}" ${i.skip ? '' : 'checked'} aria-label="Include">
+            <div class="rv-main">
+              <div class="rv-line1">
+                <input class="rv-name" data-i="${idx}" value="${escHtml(i.name)}" placeholder="ingredient">
+                <input class="rv-qty" data-i="${idx}" value="${escHtml(i.qty)}" placeholder="qty">
+              </div>
+              <div class="rv-line2">
+                <select class="rv-cat" data-i="${idx}">${catOpts(i.category)}</select>
+                ${i.raw ? `<span class="rv-raw" title="Original line">${escHtml(i.raw)}</span>` : ''}
+              </div>
+            </div>
+          </div>`).join('')}
+      </div>
+      <button class="rv-link" data-act="addrow">+ Add ingredient</button>
+      ${r.mode === 'edit' && /^https?:/.test(r.url || '') ? '<button class="rv-link" data-act="refetch">↻ Re-fetch from site</button>' : ''}
+      <div class="sheet-btns">
+        <button class="btn-cancel" data-act="cancel">Cancel</button>
+        <button class="sheet-save" data-act="save">${r.mode === 'edit' ? 'Save changes' : `Add ${included} ingredient${included === 1 ? '' : 's'}`}</button>
+      </div>`;
+  }
+  body.innerHTML = html;
+}
+
+// One delegated handler for everything inside the review sheet
+function setupReviewHandlers() {
+  const body = document.getElementById('reviewBody');
+  if (!body || body.dataset.wired) return;
+  body.dataset.wired = '1';
+
+  body.addEventListener('input', (e) => {
+    if (!review) return;
+    const t = e.target, i = t.dataset.i !== undefined ? +t.dataset.i : null;
+    if (t.dataset.f === 'title') review.title = t.value;
+    else if (t.dataset.f === 'servings') review.servings = parseInt(t.value, 10) || null;
+    else if (t.dataset.f === 'paste') review.pasteText = t.value;
+    else if (i !== null && review.ings[i]) {
+      const ing = review.ings[i];
+      ing.fix = ing.fix || {};
+      if (t.classList.contains('rv-name')) { ing.name = t.value; ing.fix.name = t.value.trim(); }
+      if (t.classList.contains('rv-qty')) { ing.qty = t.value; ing.fix.qty = t.value.trim(); }
+    }
+  });
+
+  body.addEventListener('change', (e) => {
+    if (!review) return;
+    const t = e.target, i = t.dataset.i !== undefined ? +t.dataset.i : null;
+    if (i === null || !review.ings[i]) return;
+    const ing = review.ings[i];
+    ing.fix = ing.fix || {};
+    if (t.classList.contains('rv-check')) {
+      ing.skip = !t.checked; ing.fix.skip = ing.skip;
+      t.closest('.rv-row').classList.toggle('skipped', ing.skip);
+      const btn = body.querySelector('[data-act="save"]');
+      const n = review.ings.filter(x => !x.skip && x.name).length;
+      if (btn && review.mode !== 'edit') btn.textContent = `Add ${n} ingredient${n === 1 ? '' : 's'}`;
+      const sub = body.querySelector('.rv-sub');
+      if (sub) sub.firstChild.textContent = sub.firstChild.textContent.replace(/^\d+ of \d+/, `${n} of ${review.ings.length}`);
+    }
+    if (t.classList.contains('rv-cat')) { ing.category = t.value; ing.fix.category = t.value; }
+  });
+
+  body.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]');
+    if (!act || !review) return;
+    const a = act.dataset.act;
+    if (a === 'cancel') { closeReview(); return; }
+    if (a === 'retry') { const u = review.url; closeReview(); startAddRecipe(u); return; }
+    if (a === 'parse') {
+      const lines = (review.pasteText || '').split(/\r?\n/);
+      const ings = linesToIngredients(lines);
+      if (!ings.length) { showToast('Paste at least one ingredient'); return; }
+      review.ings = ings; review.state = 'ready';
+      if (!review.title) review.title = review.url ? getDomain(review.url) : '';
+      renderReview(); return;
+    }
+    if (a === 'addrow') {
+      review.ings.push({ name: '', qty: '', category: 'produce', skip: false });
+      renderReview();
+      const names = body.querySelectorAll('.rv-name');
+      if (names.length) names[names.length - 1].focus();
+      return;
+    }
+    if (a === 'refetch') {
+      const r = review, url = r.url;
+      r.state = 'loading'; r.status = 'Fetching recipe…'; renderReview();
+      const res = await fetchRecipeFromUrl(url, (m) => { if (review === r) { r.status = m; renderReview(); } });
+      if (review !== r) return;
+      if (!res) { r.state = 'ready'; renderReview(); showToast('Couldn’t reach the site — nothing changed'); return; }
+      // Keep corrections for lines that are still the same
+      const oldFixes = {};
+      r.ings.forEach(i => { if (i.raw && i.fix) oldFixes[i.raw] = i.fix; });
+      r.ings = linesToIngredients(res.ingredients).map(i => oldFixes[i.raw] ? ingredientFromRaw(i.raw, oldFixes[i.raw]) : i);
+      if (res.servings && !r.servings) r.servings = res.servings;
+      r.state = 'ready'; renderReview(); showToast('Updated from site — review and save');
+      return;
+    }
+    if (a === 'save') saveReview();
+  });
+}
+
+function saveReview() {
+  const r = review;
+  if (!r) return;
+  const ings = r.ings.filter(i => (i.name || '').trim() || i.raw);
+  if (!ings.some(i => !i.skip && (i.name || '').trim())) { showToast('Include at least one ingredient'); return; }
+
+  // Remember corrections for future recipes
+  let settingsChanged = false;
+  ings.forEach(i => {
+    if (!i.fix) return;
+    if (i.raw && i.fix.name) {
+      const parsed = (parseIngredientString(i.raw).name || '').toLowerCase();
+      if (parsed && parsed !== i.fix.name.toLowerCase()) { settings.parseFixes = settings.parseFixes || {}; settings.parseFixes[parsed] = i.fix.name; settingsChanged = true; }
+    }
+    if (i.fix.category && i.name) {
+      const key = normalizeIngredientName(i.name);
+      if (key && settings.categoryOverrides[key] !== i.fix.category) { settings.categoryOverrides[key] = i.fix.category; settingsChanged = true; }
+    }
+  });
+  // Drop empty fix objects
+  ings.forEach(i => {
+    if (!i.fix) return;
+    Object.keys(i.fix).forEach(k => { if (i.fix[k] === '' && k !== 'qty') delete i.fix[k]; });
+    if (!Object.keys(i.fix).length) delete i.fix;
+  });
+  if (settingsChanged) saveSettings();
+
+  const title = (r.title || '').trim() || 'Untitled Recipe';
+  if (r.mode === 'edit') {
+    const rec = recipes.find(x => x.id === r.recipeId);
+    if (rec) {
+      rec.title = title;
+      rec.servings = r.servings || null;
+      rec.ingredients = ings.map(storedIngredient);
+      saveRecipes(); rebuildGroceryList(); renderRecipes(); render();
+      showToast('Recipe updated');
+    }
+  } else {
+    addRecipeDirect({ title, url: r.url, servings: r.servings, ings });
+    showToast(`Added "${title}"`);
+  }
+  closeReview();
+}
+
+// ---------- shared from another app (Android share menu) ----------
+function handleShareLaunch() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('share')) return;
+  const text = [q.get('url'), q.get('text'), q.get('title')].filter(Boolean).join(' ');
+  history.replaceState(null, '', location.pathname);
+  const m = text.match(/https?:\/\/[^\s"'<>]+/i);
+  if (!m) { showToast('Nothing to add — share a recipe page link'); return; }
+  recipesCollapsed = false;
+  renderRecipes();
+  startAddRecipe(m[0].replace(/[),.]+$/, ''));
+}
+
 function setRecipeScale(recipe, factor) {
   recipe.scale = Math.round(factor * 100) / 100;
   saveRecipes();
@@ -291,6 +695,13 @@ function renderRecipes() {
 
       card.appendChild(info);
 
+      const edit = document.createElement('button');
+      edit.className = 'recipe-edit';
+      edit.textContent = '✎';
+      edit.title = 'Edit ingredients';
+      edit.onclick = (e) => { e.stopPropagation(); openRecipeEditor(recipe); };
+      card.appendChild(edit);
+
       const del = document.createElement('button');
       del.className = 'recipe-delete';
       del.textContent = '×';
@@ -329,489 +740,73 @@ function renderRecipes() {
     row1.appendChild(addBtn);
     form.appendChild(row1);
 
-    const statusEl = document.createElement('div');
-    statusEl.className = 'recipe-status';
-    statusEl.style.display = 'none';
-    form.appendChild(statusEl);
-
-    // Bulk add toggle
+    const links = document.createElement('div');
+    links.className = 'recipe-add-links';
+    const pasteLink = document.createElement('div');
+    pasteLink.className = 'bulk-add-toggle';
+    pasteLink.textContent = '✎ Paste ingredients instead';
     const bulkToggle = document.createElement('div');
     bulkToggle.className = 'bulk-add-toggle';
-    bulkToggle.textContent = '+ Bulk add multiple recipes';
-    form.appendChild(bulkToggle);
+    bulkToggle.textContent = '+ Bulk add';
+    links.appendChild(pasteLink);
+    links.appendChild(bulkToggle);
+    form.appendChild(links);
 
     // Bulk add container (hidden by default)
     const bulkContainer = document.createElement('div');
     bulkContainer.style.display = 'none';
-
     const bulkTextarea = document.createElement('textarea');
     bulkTextarea.className = 'bulk-textarea';
-    bulkTextarea.placeholder = 'Paste one URL per line...\n\nhttps://example.com/recipe-1\nhttps://example.com/recipe-2\nhttps://example.com/recipe-3';
+    bulkTextarea.placeholder = 'Paste one URL per line...\n\nhttps://example.com/recipe-1\nhttps://example.com/recipe-2';
     bulkContainer.appendChild(bulkTextarea);
-
     const bulkRow = document.createElement('div');
     bulkRow.className = 'recipe-add-row';
     bulkRow.style.marginTop = '8px';
-
     const bulkBtn = document.createElement('button');
     bulkBtn.className = 'recipe-add-btn';
     bulkBtn.style.width = '100%';
     bulkBtn.textContent = 'Add All Recipes';
     bulkRow.appendChild(bulkBtn);
     bulkContainer.appendChild(bulkRow);
-
     const bulkStatusEl = document.createElement('div');
     bulkStatusEl.className = 'recipe-status';
     bulkStatusEl.style.display = 'none';
     bulkContainer.appendChild(bulkStatusEl);
-
     form.appendChild(bulkContainer);
 
     bulkToggle.onclick = () => {
       const isOpen = bulkContainer.style.display !== 'none';
       bulkContainer.style.display = isOpen ? 'none' : 'block';
-      bulkToggle.textContent = isOpen ? '+ Bulk add multiple recipes' : '− Hide bulk add';
+      bulkToggle.textContent = isOpen ? '+ Bulk add' : '− Hide bulk add';
+    };
+    pasteLink.onclick = () => openReview({ mode: 'new', state: 'paste', url: normalizeRecipeUrl(urlInput.value || ''), title: '', servings: null, ings: [] });
+
+    bulkBtn.onclick = async () => {
+      const urls = bulkTextarea.value.split('\n').map(l => l.trim()).filter(l => l.length > 5).map(normalizeRecipeUrl);
+      if (!urls.length) return;
+      bulkBtn.classList.add('loading'); bulkBtn.textContent = '...';
+      const failed = []; let added = 0, skipped = 0;
+      bulkStatusEl.className = 'recipe-status'; bulkStatusEl.style.display = 'block';
+      for (let i = 0; i < urls.length; i++) {
+        bulkStatusEl.textContent = `Fetching ${i + 1} of ${urls.length}...`;
+        if (recipes.some(r => r.url === urls[i])) { skipped++; continue; }
+        const res = await fetchRecipeFromUrl(urls[i]);
+        if (res) { addRecipeDirect({ title: res.title, url: urls[i], servings: res.servings, ings: linesToIngredients(res.ingredients) }); added++; }
+        else failed.push(urls[i]);
+        if (i < urls.length - 1) await new Promise(r => setTimeout(r, 800));
+      }
+      bulkBtn.classList.remove('loading'); bulkBtn.textContent = 'Add All Recipes';
+      bulkTextarea.value = failed.join('\n');
+      let msg = `Added ${added}`;
+      if (skipped) msg += `, ${skipped} already saved`;
+      if (failed.length) msg += `. ${failed.length} couldn't be read and are left in the box — add those one at a time to paste their ingredients.`;
+      bulkStatusEl.textContent = msg;
+      bulkStatusEl.className = 'recipe-status' + (failed.length ? ' error' : '');
     };
 
-    async function bulkAddRecipes() {
-      const text = bulkTextarea.value.trim();
-      if (!text) return;
-
-      const urls = text.split('\n')
-        .map(line => line.trim())
-        .filter(line => line && line.length > 5)
-        .map(line => line.match(/^https?:\/\//) ? line : 'https://' + line);
-
-      if (urls.length === 0) return;
-
-      bulkBtn.classList.add('loading');
-      bulkBtn.textContent = '...';
-      let added = 0;
-      let failed = 0;
-
-      for (let i = 0; i < urls.length; i++) {
-        bulkStatusEl.textContent = `Processing ${i + 1} of ${urls.length}...`;
-        bulkStatusEl.className = 'recipe-status';
-        bulkStatusEl.style.display = 'block';
-
-        // Check for duplicate URL
-        if (recipes.some(r => r.url === urls[i])) {
-          added++;
-          continue;
-        }
-
-        try {
-          // Reuse the same addRecipe logic but with a specific URL
-          urlInput.value = urls[i];
-          await addRecipe();
-          added++;
-        } catch(e) {
-          failed++;
-        }
-
-        // Small delay between requests to avoid rate limiting
-        if (i < urls.length - 1) {
-          await new Promise(resolve => setTimeout(resolve, 1500));
-        }
-      }
-
-      bulkBtn.classList.remove('loading');
-      bulkBtn.textContent = 'Add All Recipes';
-      bulkTextarea.value = '';
-
-      const msg = `Done! Added ${added} recipe${added !== 1 ? 's' : ''}${failed > 0 ? `, ${failed} failed` : ''}.`;
-      bulkStatusEl.textContent = msg;
-      bulkStatusEl.style.display = 'block';
-      setTimeout(() => { bulkStatusEl.style.display = 'none'; }, 5000);
-    }
-
-    bulkBtn.onclick = bulkAddRecipes;
-
-    function showStatus(msg, isError) {
-      statusEl.textContent = msg;
-      statusEl.className = 'recipe-status' + (isError ? ' error' : '');
-      statusEl.style.display = 'block';
-    }
-
-    async function addRecipe() {
-      const u = urlInput.value.trim();
-      if (!u) return;
-
-      const fullUrl = u.match(/^https?:\/\//) ? u : 'https://' + u;
-      addBtn.classList.add('loading');
-      addBtn.textContent = '...';
-      showStatus('Fetching recipe...', false);
-
-      try {
-        // Try multiple fetch methods (ordered by reliability)
-        // Jina Reader renders pages server-side and bypasses most bot-blocking.
-        // We request HTML from Jina so we can use the robust JSON-LD extractor.
-        const proxies = [
-          { url: u => `https://r.jina.ai/${u}`, type: 'jina-html' },
-          { url: u => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`, type: 'html' },
-          { url: u => `https://corsproxy.io/?url=${encodeURIComponent(u)}`, type: 'html' },
-          { url: u => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`, type: 'html' },
-          { url: u => `https://api.allorigins.win/get?url=${encodeURIComponent(u)}`, type: 'json' },
-          { url: u => `https://proxy.cors.sh/${u}`, type: 'html' },
-          { url: u => `https://r.jina.ai/${u}`, type: 'jina-md' },
-        ];
-
-        let html = null;
-        let jinaText = null;
-
-        for (const proxy of proxies) {
-          try {
-            let headers = {};
-            if (proxy.type === 'jina-html') headers = { 'X-Return-Format': 'html' };
-            else if (proxy.type === 'jina-md') headers = { 'X-Return-Format': 'markdown' };
-
-            const resp = await fetch(proxy.url(fullUrl), {
-              signal: AbortSignal.timeout(15000),
-              headers
-            });
-            if (resp.ok) {
-              let text = await resp.text();
-              if (proxy.type === 'json') {
-                try { text = JSON.parse(text).contents || ''; } catch(e) {}
-              }
-
-              if (proxy.type === 'jina-html') {
-                // Jina HTML may contain JSON-LD or recipe markup — route through the HTML pipeline
-                if (text && text.length > 500 && (text.includes('recipeIngredient') || text.includes('<'))) {
-                  html = text;
-                  break;
-                }
-              } else if (proxy.type === 'jina-md') {
-                if (text && text.length > 300) {
-                  jinaText = text;
-                  break;
-                }
-              } else if (text && text.length > 500 && text.includes('<')) {
-                html = text;
-                break;
-              }
-            }
-          } catch(e) { /* try next proxy */ }
-        }
-
-        // If we only got Jina markdown (no HTML worked), parse it as a last resort
-        if (!html && jinaText) {
-          const jinaResult = extractFromMarkdown(jinaText);
-          if (jinaResult && jinaResult.ingredients.length > 0) {
-            const categorized = jinaResult.ingredients.map(raw => {
-              const parsed = parseIngredientString(raw);
-              return { name: parsed.name, qty: parsed.qty, category: categorizeIngredient(parsed.name, parsed.qty) };
-            }).filter(ing => ing.name && ing.name.length >= 2 && !shouldExcludeIngredient(ing.name) && !isJustUnit(ing.name));
-
-            if (categorized.length > 0) {
-              addRecipeFromResult({ title: jinaResult.title || 'Recipe', ingredients: categorized }, fullUrl);
-              return;
-            }
-          }
-        }
-
-        if (!html) {
-          // Try the Claude API as fallback (works inside Claude's interface)
-          try {
-            const result = await extractWithAI(fullUrl);
-            if (result) {
-              addRecipeFromResult(result, fullUrl);
-              return;
-            }
-          } catch(e) { /* fall through to manual */ }
-
-          // All methods failed — show manual entry
-          showManualEntry(fullUrl, form);
-          return;
-        }
-
-        showStatus('Extracting ingredients...', false);
-
-        // Parse the HTML and look for JSON-LD structured data
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-        const jsonLdScripts = doc.querySelectorAll('script[type="application/ld+json"]');
-        let recipeData = null;
-
-        jsonLdScripts.forEach(el => {
-          try {
-            const data = JSON.parse(el.textContent);
-            const found = findRecipeInJsonLd(data);
-            if (found) recipeData = found;
-          } catch(e) {}
-        });
-
-        // Fallback: look for microdata or common recipe markup
-        if (!recipeData) {
-          recipeData = extractFromHtml(doc);
-        }
-
-        if (!recipeData || !recipeData.ingredients || recipeData.ingredients.length === 0) {
-          // Try AI fallback
-          try {
-            const result = await extractWithAI(fullUrl);
-            if (result) {
-              addRecipeFromResult(result, fullUrl);
-              return;
-            }
-          } catch(e) {}
-
-          showManualEntry(fullUrl, form);
-          return;
-        }
-
-        // Categorize ingredients locally
-        const categorized = recipeData.ingredients.map(raw => {
-          const parsed = parseIngredientString(raw);
-          return {
-            name: parsed.name,
-            qty: parsed.qty,
-            category: categorizeIngredient(parsed.name, parsed.qty)
-          };
-        }).filter(ing => ing.name && ing.name.length >= 2 && !shouldExcludeIngredient(ing.name) && !isJustUnit(ing.name));
-
-        addRecipeFromResult({
-          title: recipeData.title || 'Untitled Recipe',
-          ingredients: categorized
-        }, fullUrl);
-
-      } catch(e) {
-        console.error(e);
-        showStatus('Could not fetch recipe. Add ingredients manually below.', true);
-        showManualEntry(fullUrl, form);
-      } finally {
-        addBtn.classList.remove('loading');
-        addBtn.textContent = 'Add';
-      }
-    }
-
-    // Try Claude API (works inside Claude interface, fails on standalone)
-    async function extractWithAI(fullUrl) {
-      const CATEGORY_IDS = CATEGORIES.map(c => c.id);
-      const prompt = `Go to this recipe URL and extract the recipe title and all ingredients: ${fullUrl}
-
-Categorize each ingredient into one of these grocery categories: ${CATEGORY_IDS.join(', ')}.
-
-Respond ONLY with a JSON object (no markdown, no backticks, no explanation) in this exact format:
-{
-  "title": "Recipe Name",
-  "ingredients": [
-    {"name": "chicken breast", "qty": "2 lbs", "category": "meat"},
-    {"name": "olive oil", "qty": "2 tbsp", "category": "pantry"}
-  ]
-}
-
-Category mapping:
-- produce: fruits, vegetables, fresh herbs, garlic, ginger, lemon, lime
-- dairy: milk, cheese, eggs, butter, yogurt, cream
-- meat: chicken, beef, pork, fish, salmon, shrimp, seafood, bacon, sausage
-- bakery: bread, tortillas, rolls, buns, pita
-- pantry: oil, vinegar, canned goods, pasta, rice, flour, sugar, spices, sauces, condiments, broth, stock, honey, soy sauce, sesame oil, cornstarch
-- frozen: frozen vegetables, frozen meals, ice cream
-- beverages: drinks, juice, coffee, tea, wine, beer
-- snacks: chips, crackers, nuts, granola bars, cookies
-- household: paper towels, soap, cleaning supplies, bags, foil, plastic wrap
-
-Use simple common ingredient names (e.g. "salmon fillets" not "4 6-oz center-cut salmon fillets"). Put the full amount and unit in qty.`;
-
-      const resp = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 1000,
-          tools: [{ type: 'web_search_20250305', name: 'web_search' }],
-          messages: [{ role: 'user', content: prompt }]
-        })
-      });
-
-      if (!resp.ok) return null;
-
-      const data = await resp.json();
-      const textParts = (data.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
-      const clean = textParts.replace(/```json|```/g, '').trim();
-      const jsonMatch = clean.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) return null;
-      return JSON.parse(jsonMatch[0]);
-    }
-
-    function addRecipeFromResult(result, fullUrl) {
-      const CATEGORY_IDS = CATEGORIES.map(c => c.id);
-      const filteredIngredients = (result.ingredients || [])
-        .map(ing => ({
-          name: cleanIngName(ing.name),
-          qty: ing.qty || '',
-          category: CATEGORY_IDS.includes(ing.category) ? ing.category : categorizeIngredient(ing.name)
-        }))
-        .filter(ing => ing.name && ing.name.length >= 2 && !shouldExcludeIngredient(ing.name) && !isJustUnit(ing.name));
-
-      recipes.push({
-        title: result.title || 'Untitled Recipe',
-        url: fullUrl,
-        id: uid(),
-        active: true,
-        ingredients: filteredIngredients,
-        servings: result.servings || null,   // original yield from the site (may be unknown)
-        scale: 1                              // multiplier the user has chosen
-      });
-      saveRecipes();
-      rebuildGroceryList();
-
-      const addedCount = filteredIngredients.length;
-      showStatus(`Added "${result.title}" with ${addedCount} ingredients!`, false);
-      urlInput.value = '';
-      addBtn.classList.remove('loading');
-      addBtn.textContent = 'Add';
-      renderRecipes();
-      render();
-      setTimeout(() => { statusEl.style.display = 'none'; }, 4000);
-    }
-
-    // Show manual ingredient entry form
-    function showManualEntry(fullUrl, parentForm) {
-      // Remove existing manual form if any
-      const existing = parentForm.querySelector('.manual-ingredients');
-      if (existing) existing.remove();
-
-      addBtn.classList.remove('loading');
-      addBtn.textContent = 'Add';
-
-      const manual = document.createElement('div');
-      manual.className = 'manual-ingredients';
-
-      const titleLabel = document.createElement('div');
-      titleLabel.className = 'manual-ingredients-title';
-      titleLabel.textContent = 'Add ingredients manually';
-      manual.appendChild(titleLabel);
-
-      // Recipe title input
-      const titleRow = document.createElement('div');
-      titleRow.className = 'manual-ing-row';
-      const titleInput = document.createElement('input');
-      titleInput.className = 'manual-ing-name';
-      titleInput.placeholder = 'Recipe name...';
-      titleInput.style.fontWeight = '600';
-      titleRow.appendChild(titleInput);
-      manual.appendChild(titleRow);
-
-      // Ingredient rows container
-      const rowsContainer = document.createElement('div');
-
-      function addIngRow(name, qty, category) {
-        const row = document.createElement('div');
-        row.className = 'manual-ing-row';
-
-        const nameIn = document.createElement('input');
-        nameIn.className = 'manual-ing-name';
-        nameIn.placeholder = 'Ingredient...';
-        nameIn.value = name || '';
-        row.appendChild(nameIn);
-
-        const qtyIn = document.createElement('input');
-        qtyIn.className = 'manual-ing-qty';
-        qtyIn.placeholder = 'qty';
-        qtyIn.value = qty || '';
-        row.appendChild(qtyIn);
-
-        const catSel = document.createElement('select');
-        catSel.className = 'manual-ing-cat';
-        CATEGORIES.forEach(c => {
-          const opt = document.createElement('option');
-          opt.value = c.id;
-          opt.textContent = c.name;
-          if (c.id === (category || 'pantry')) opt.selected = true;
-          catSel.appendChild(opt);
-        });
-        row.appendChild(catSel);
-
-        const delBtn = document.createElement('button');
-        delBtn.className = 'recipe-delete';
-        delBtn.textContent = '×';
-        delBtn.onclick = () => row.remove();
-        row.appendChild(delBtn);
-
-        // Enter on name -> qty, Enter on qty -> next row
-        nameIn.addEventListener('keydown', e => {
-          if (e.key === 'Enter') { e.preventDefault(); qtyIn.focus(); }
-        });
-        qtyIn.addEventListener('keydown', e => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            addIngRow();
-            const rows = rowsContainer.querySelectorAll('.manual-ing-row');
-            const lastNameInput = rows[rows.length - 1].querySelector('.manual-ing-name');
-            if (lastNameInput) lastNameInput.focus();
-          }
-        });
-
-        rowsContainer.appendChild(row);
-        return nameIn;
-      }
-
-      // Start with 3 empty rows
-      addIngRow(); addIngRow(); addIngRow();
-      manual.appendChild(rowsContainer);
-
-      // Add more row button
-      const addMoreBtn = document.createElement('button');
-      addMoreBtn.className = 'recipe-add-btn';
-      addMoreBtn.style.width = '100%';
-      addMoreBtn.style.marginTop = '4px';
-      addMoreBtn.style.background = 'var(--bg)';
-      addMoreBtn.style.color = 'var(--text-muted)';
-      addMoreBtn.style.border = '1.5px dashed var(--border)';
-      addMoreBtn.textContent = '+ More ingredients';
-      addMoreBtn.onclick = () => {
-        const inp = addIngRow();
-        inp.focus();
-      };
-      manual.appendChild(addMoreBtn);
-
-      // Save button
-      const saveBtn = document.createElement('button');
-      saveBtn.className = 'manual-save-btn';
-      saveBtn.textContent = 'Save Recipe';
-      saveBtn.onclick = () => {
-        const rows = rowsContainer.querySelectorAll('.manual-ing-row');
-        const ingredients = [];
-        rows.forEach(row => {
-          const n = row.querySelector('.manual-ing-name').value.trim();
-          const q = row.querySelector('.manual-ing-qty').value.trim();
-          const c = row.querySelector('.manual-ing-cat').value;
-          if (n) ingredients.push({ name: n, qty: q, category: c });
-        });
-
-        if (ingredients.length === 0) {
-          showStatus('Add at least one ingredient.', true);
-          return;
-        }
-
-        const rTitle = titleInput.value.trim() || 'Untitled Recipe';
-        recipes.push({
-          title: rTitle,
-          url: fullUrl,
-          id: uid(),
-          active: true,
-          ingredients,
-          servings: null,
-          scale: 1
-        });
-        saveRecipes();
-        rebuildGroceryList();
-        showStatus(`Added "${rTitle}" with ${ingredients.length} ingredients!`, false);
-        urlInput.value = '';
-        renderRecipes();
-        render();
-        setTimeout(() => { statusEl.style.display = 'none'; }, 4000);
-      };
-      manual.appendChild(saveBtn);
-
-      parentForm.appendChild(manual);
-    }
-
-    urlInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); addRecipe(); }
-    });
-    addBtn.onclick = addRecipe;
+    const go = () => { const u = urlInput.value.trim(); if (!u) return; urlInput.value = ''; startAddRecipe(u); };
+    urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+    addBtn.onclick = go;
 
     body.appendChild(form);
     section.appendChild(body);
@@ -1009,6 +1004,21 @@ function parseIngredientString(raw) {
   // Strip "(optional)" anywhere
   raw = raw.replace(/\(optional\)/gi, '').trim();
 
+  // Per-item size right after the count: "4 (6- to 8-oz.) chicken breasts", "2 (14.5 oz) cans tomatoes"
+  const perItem = raw.match(/^(\d+)\s*\(\s*([\d.\/]+)\s*-?\s*(?:to\s*([\d.\/]+)\s*-?\s*)?(ounces?|oz|pounds?|lbs?|lb|grams?|g)\.?(?:\s*each)?\s*\)\s*(.+)$/i);
+  if (perItem) {
+    const rest = perItem[5];
+    const containerWord = rest.match(/^(cans?|jars?|packages?|bags?|boxes|box|containers?|bottles?|cartons?)\s+(?:of\s+)?(.+)$/i);
+    if (containerWord) return { name: cleanIngName(containerWord[2]), qty: `${perItem[1]} ${normalizeUnit(containerWord[1])}` };
+    const size = parseQty(`${perItem[3] || perItem[2]} ${perItem[4]}`);
+    const u = normalizeUnit(size && size.unit);
+    if (size && size.amount && getUnitGroup(u) === 'weight') {
+      const totalOz = parseInt(perItem[1], 10) * size.amount * UNIT_GROUPS.weight.units[u];
+      const qty = totalOz >= 16 ? `${formatAmount(totalOz / 16)} lb` : `${formatAmount(totalOz)} oz`;
+      return { name: cleanIngName(rest), qty };
+    }
+  }
+
   // Before stripping parens, try to extract a useful weight/measure from them
   // e.g. "2 chicken breasts (1 1/2 to 2 pounds total)" → prefer "2 lb"
   // e.g. "sun-dried tomatoes (2 1/2 ounces)" → "2 1/2 oz"
@@ -1051,11 +1061,19 @@ function parseIngredientString(raw) {
   }
 
   // Handle "N to M items" pattern: "6 to 8 ears of corn" → name: "corn", qty: "6-8"
-  const rangeMatch = raw.match(/^([\d/.]+)\s+to\s+([\d/.]+)\s+(.+)$/i);
-  if (rangeMatch) {
-    const qty = `${rangeMatch[1]}-${rangeMatch[2]}`;
-    let name = rangeMatch[3].replace(/^ears?\s+of\s+/i, ''); // "ears of corn" → "corn"
-    return { name: cleanIngName(name), qty };
+  const rangeMatch = raw.match(/^([\d/.]+(?:\s+\d+\/\d+)?)\s*(?:to|-|–)\s*([\d/.]+(?:\s+\d+\/\d+)?)\s+(.+)$/i);
+  if (rangeMatch && !/^\d+\s+\d+\/\d+$/.test(rangeMatch[1] + ' ' + rangeMatch[2])) {
+    // Use the upper amount so you never come up short, and keep any unit that follows
+    const rest = rangeMatch[3].replace(/^ears?\s+of\s+/i, '');   // "ears of corn" → "corn"
+    if (extractUnit(rest)) return parseIngredientString(`${rangeMatch[2]} ${rest}`);
+    return { name: cleanIngName(rest), qty: `${rangeMatch[1]}-${rangeMatch[2]}` };
+  }
+
+  // "14.5 ounce can beef broth" / "28-oz. can crushed tomatoes" → one can
+  const sizedContainer = raw.match(/^(?:(\d+)\s+)?[\d.]+\s*-?\s*(?:ounces?|oz\.?|grams?|g|ml|lbs?|pounds?)\s+(cans?|jars?|packages?|pkgs?\.?|bags?|boxes|box|containers?|bottles?|cartons?)\s+(?:of\s+)?(.+)$/i);
+  if (sizedContainer) {
+    const n = sizedContainer[1] ? parseInt(sizedContainer[1], 10) : 1;
+    return { name: cleanIngName(sizedContainer[3]), qty: `${n} ${normalizeUnit(sizedContainer[2].replace(/\.$/, ''))}` };
   }
 
   // Number pattern: handles "2", "1/2", "1 1/2", ".5"
@@ -1118,6 +1136,15 @@ function cleanIngName(n) {
   // e.g. "chicken breasts or thighs" → "chicken breasts", "butter or olive oil" → "butter".
   // For "red or orange bell pepper" this yields "red" but the synonym table maps all
   // bell-pepper variants together downstream, so the final result is still correct.
+  const orAny = n.match(/^(.+?)\s+or\s+(.+)$/i);
+  if (orAny) {
+    // "red bell or orange bell peppers" → "red bell peppers" (the alternatives share a trailing noun)
+    const bt = orAny[1].trim().split(/\s+/), at = orAny[2].trim().split(/\s+/);
+    const k = at.indexOf(bt[bt.length - 1]);
+    if (bt.length > 1 && k > 0 && at.length - k - 1 >= 1 && at.length - k - 1 <= 2) {
+      n = bt.join(' ') + ' ' + at.slice(k + 1).join(' ');
+    }
+  }
   const orM = n.match(/^(\S+)\s+or\s+(\S+)\s+(.+)$/i);
   const ADJ = /^(corn|flour|wheat|whole.?wheat|white|brown|red|green|yellow|orange|purple|black|sweet|russet|yukon|baby|fresh|dried|frozen|canned|lean|boneless|skinless|large|small|medium|mild|hot|spicy|smoked|plain|greek|regular|light|dark|golden|kosher|sea|table|unsalted|salted|salt|full.?fat|low.?fat|nonfat|skim|whole|2%|1%|extra.?firm|firm|soft|crunchy|creamy|chunky|smooth|thin|thick|jumbo|extra.?large)$/i;
   if (orM && ADJ.test(orM[1])) {
@@ -1131,8 +1158,12 @@ function cleanIngName(n) {
   // Only remove text after a comma if that text is a prep instruction,
   // NOT if it continues the ingredient name (e.g. "boneless, skinless chicken breasts").
   // Prep clauses start with participles/phrases like "diced", "cut into", "to taste", etc.
-  const prepClause = /,\s*(cut |diced|chopped|sliced|minced|crushed|grated|shredded|melted|softened|divided|separated|drained|rinsed|trimmed|peeled|seeded|deveined|pitted|cored|cubed|julienned|beaten|whisked|sifted|packed|to taste|for |plus |or |at room|room temp|thawed|warmed|cooled|halved|quartered|crumbled|torn|pressed|squeezed|patted|rinsed|well |finely|coarsely|roughly|thinly|thickly|optional|as needed|if |about ).*$/i;
+  const prepClause = /,\s*(cut |diced|chopped|sliced|minced|crushed|grated|shredded|melted|softened|divided|separated|drained|rinsed|trimmed|peeled|seeded|deveined|pitted|cored|cubed|julienned|beaten|whisked|sifted|packed|to taste|for |plus |or |at room|room temp|thawed|warmed|cooled|halved|quartered|crumbled|torn|pressed|squeezed|patted|rinsed|well |finely|coarsely|roughly|thinly|thickly|optional|as needed|if |about |juiced|zested|at room).*$/i;
   n = n.replace(prepClause, '').trim();
+  // "pepper slices plus 1/4 cup of juice and additional peppers for serving" → "pepper slices"
+  n = n.replace(/\s+(?:plus|and additional|additional)\s.*$/i, '').trim();
+  // "black pepper more for later", "salt more to taste" → drop the note
+  n = n.replace(/\s+(?:and |plus )?more\b.*$/i, '').trim();
 
   // Normalize commas between descriptor words: "boneless, skinless" → "boneless skinless"
   n = n.replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1155,7 +1186,7 @@ function cleanIngName(n) {
   }
 
   // Trailing prep words with no comma: "Lettuce finely chopped" → "Lettuce", "onion diced" → "onion"
-  const trailingPrep = /\s+(?:(?:very |finely |coarsely |roughly |thinly |thickly )?(?:chopped|diced|minced|sliced|grated|shredded|crushed|cubed|julienned|torn|beaten|whisked|melted|softened|divided|separated|drained|rinsed|peeled|trimmed|seeded|deveined|pitted|cored|halved|quartered|crumbled|mashed|pressed|squeezed|thawed|warmed|cooled|toasted|for serving|for garnish|for topping|to taste|as needed|optional|plus more))+$/i;
+  const trailingPrep = /\s+(?:(?:very |finely |coarsely |roughly |thinly |thickly )?(?:chopped|diced|minced|sliced|grated|shredded|crushed|cubed|julienned|torn|beaten|whisked|melted|softened|divided|separated|drained|rinsed|peeled|trimmed|seeded|deveined|pitted|cored|halved|quartered|crumbled|mashed|pressed|squeezed|thawed|warmed|cooled|toasted|juiced|zested|dried|ground|for serving|for garnish|for topping|to taste|as needed|optional|plus more))+$/i;
   let prevT = '';
   while (prevT !== n) { prevT = n; n = n.replace(trailingPrep, '').trim(); }
 
@@ -1175,7 +1206,10 @@ function cleanIngName(n) {
   n = n.replace(/\s+/g, ' ').trim();
   if (/^pepper$/i.test(n)) n = 'black pepper';
   // Normalize casing so "Tomatoes" and "tomatoes" look (and merge) the same
-  if (/^[A-Z]/.test(n) && n.slice(1) === n.slice(1).toLowerCase()) n = n.toLowerCase();
+  const PROPER = /^(italian|mexican|french|greek|thai|spanish|cajun|dijon|asian|chinese|japanese|korean|indian|english|swiss|cuban|jamaican|mediterranean|tuscan|texas|old bay|worcestershire|sriracha|tabasco|kalamata|yukon|granny smith|honeycrisp|vidalia|roma|persian|thai)\b/i;
+  if (/^[A-Z]/.test(n) && n.slice(1) === n.slice(1).toLowerCase() && !PROPER.test(n)) n = n.toLowerCase();
+  // Also re-capitalize a proper adjective that arrived lowercase ("italian seasoning" → "Italian seasoning")
+  n = n.replace(/^(italian|mexican|french|greek|thai|spanish|cajun|dijon|tuscan)\b/, (m) => m[0].toUpperCase() + m.slice(1));
   if (n.length < 2) return '';
   return n;
 }
@@ -1207,8 +1241,7 @@ function shouldExcludeIngredient(name) {
     /^cooking spray$/,
     /^non-?stick spray$/,
     /^nonstick spray$/,
-    /^salt and pepper$/,
-    /^salt and pepper to taste$/,
+    /^(kosher |sea |table |fine )?salt (and|&) (freshly )?(ground )?(black )?pepper( to taste)?$/,
     /^boneless$/,              // junk leftover from bad parse
     /^skinless$/,
     /^boneless skinless$/,
@@ -1239,7 +1272,8 @@ function categorizeIngredient(name, qty) {
 
   // HIGH PRIORITY pantry overrides — these collide with produce/meat keywords otherwise.
   // "black pepper", "ground black pepper", "white pepper", or just "pepper" → pantry (spice), not produce.
-  if (/\b(black|white|ground|cracked|whole)\s+pepper(corns?)?\b/.test(n) || /\bpeppercorns?\b/.test(n) || /^(?:freshly\s+)?(?:ground\s+)?pepper$/.test(n)) {
+  if (/\b(black|white|ground|cracked|whole)\s+pepper(corns?)?\b/.test(n) || /\bpeppercorns?\b/.test(n) || /^(?:freshly\s+)?(?:ground\s+)?pepper$/.test(n)
+      || /\b(cayenne|aleppo|szechuan|sichuan)\b/.test(n) || /\b(pinch|pinches|dash|dashes)\b/.test(q)) {
     return 'pantry';
   }
   // Jarred / preserved produce lives on the shelf
@@ -1271,6 +1305,11 @@ function categorizeIngredient(name, qty) {
   // Herbs measured by the teaspoon/tablespoon are the dried jar, not a fresh bunch → pantry
   if (/\b(oregano|basil|thyme|rosemary|sage|parsley|cilantro|dill|mint|tarragon|marjoram|chives?|bay lea(?:f|ves)|herbs?)\b/.test(n)
       && /^\s*[\d\s/.¼½¾⅓⅔⅛⅜⅝⅞]*\s*(tsp|teaspoons?|tbsp|tablespoons?)\b/.test(q)) {
+    return 'pantry';
+  }
+  // Condiments, oils, vinegars, sauces, seasonings → pantry, even with a produce word inside
+  if (/\b(vinegar|oil|sauce|syrup|ketchup|mustard|mayo|mayonnaise|dressing|seasoning|marinade|relish|jam|jelly|preserves|pesto|hummus|tahini|curry paste)\b/.test(n)
+      && !/\boil.?packed\b/.test(n) && !/\bcream\b/.test(n)) {
     return 'pantry';
   }
   // Bottled/canned juices → beverages ("pineapple juice", "orange juice", "apple juice").
@@ -1431,6 +1470,7 @@ function rebuildGroceryList() {
     if (!recipe.active || !recipe.ingredients) return;
     const factor = recipeFactor(recipe);
     recipe.ingredients.forEach(ing => {
+      if (!ing || ing.skip) return;
       const normKey = normalizeIngredientName(ing.name);
       if (!normKey) return;
       const qty = scaleQty(ing.qty || '', factor);
@@ -1712,7 +1752,8 @@ const PACK_SIZES = [
   [/\bcottage cheese|ricotta|mascarpone\b/, { label: 'container', wt: 15, vol: 90 }],
   [/\b(greek )?yogurt\b/,                   { label: 'container', vol: 96, wt: 32 }],
   [/\bbuttermilk\b/,                        { label: 'quart',     vol: 192 }],
-  [/\bmilk\b/,                              { label: 'half gallon', vol: 384 }],
+  [/\bcoconut milk\b/,                      { label: 'can',       vol: 84, wt: 14 }],
+  [/^(?!.*\b(coconut|evaporated|condensed|almond|oat|soy)\b).*\bmilk\b/, { label: 'half gallon', vol: 384 }],
   [/\bbutter\b/,                            { label: 'lb',        vol: 96, wt: 16, count: 4, unit: 'stick' }],
   [/\beggs?\b/,                             { label: 'dozen',     count: 12 }],
   [/\b(parmesan|parmigiano|pecorino|romano)\b/, { label: 'wedge', vol: 48, wt: 8 }],
@@ -1722,7 +1763,8 @@ const PACK_SIZES = [
   // ---- Produce ----
   [/^garlic$|\bgarlic cloves?\b/,           { label: 'head',      count: 10, unit: 'clove', vol: 10 }],   // ~1 tsp minced per clove
   [/\bgreen onions?\b|\bscallions?\b/,      { label: 'bunch',     count: 6 }],
-  [/\b(cilantro|parsley|basil|mint|dill|chives?|rosemary|thyme|sage|oregano|tarragon)\b/, { label: 'bunch', fixed: true, spiceBelow: 12 }],  // under ¼ cup → dried jar
+  [/\bonions?\b/,                           { label: '',          vol: 48, count: 1 }],   // ~1 cup chopped per onion
+  [/^(?!.*\b(pesto|seasoning|paste|sauce|oil|dried)\b).*\b(cilantro|parsley|basil|mint|dill|chives?|rosemary|thyme|sage|oregano|tarragon)\b/, { label: 'bunch', fixed: true, spiceBelow: 12 }],  // under ¼ cup → dried jar
   [/\bginger\b/,                            { label: 'piece',     fixed: true }],
   [/\b(spinach|arugula|kale|spring mix|salad greens|lettuce)\b/, { label: 'bag', vol: 240, wt: 5 }],
   [/\bstrawberr/,                            { label: 'lb',        vol: 144, wt: 16 }],
@@ -1791,6 +1833,8 @@ function purchaseQty(item, catId) {
   const p = parseQty(need);
   if (!p) return { buy: need, need: '' };
   const unit = normalizeUnit(p.unit);
+  // Already a store container ("1 can", "2 jars", "1 package") — that's what you buy
+  if (/^(can|jar|package|bag|box|container|bottle|carton|loaf|bunch|head)s?$/.test(unit)) return { buy: need, need: '' };
   const group = getUnitGroup(unit);   // 'volume' | 'weight' | null
   const amt = p.amount;
   const tsp = group === 'volume' ? amt * UNIT_GROUPS.volume.units[unit] : null;
@@ -1798,7 +1842,7 @@ function purchaseQty(item, catId) {
 
   for (const [re, pack] of PACK_SIZES) {
     if (!re.test(key)) continue;
-    if (pack.spiceBelow && tsp != null && tsp < pack.spiceBelow) return { buy: '1', need };
+    if (pack.spiceBelow && catId !== 'produce' && tsp != null && tsp < pack.spiceBelow) return { buy: '1', need };
     let count = null;
     if (pack.fixed) count = 1;
     else if (tsp != null && pack.vol) count = tsp / pack.vol;
@@ -1813,11 +1857,14 @@ function purchaseQty(item, catId) {
     return { buy: label ? `${n} ${label}` : String(n), need: redundant ? '' : need };
   }
 
+  if (/^(pinch|dash)(es)?$/.test(unit)) return { buy: '1', need };
   // Shelf-stable items measured by the spoon or cup → one jar/bottle/bag
   if (ONE_CONTAINER_CATS.includes(catId) && (group === 'volume' || (group === 'weight' && oz < 12))) {
     return { buy: '1', need };
   }
 
+  // Half a pepper, ¾ of an onion... you still buy a whole one
+  if (!unit && amt > 0 && amt % 1 !== 0) return { buy: String(Math.ceil(amt)), need };
   // Already a purchasable amount (counts, weights, cans)
   return { buy: need, need: '' };
 }
@@ -2429,8 +2476,16 @@ function toggleSettings() {
 }
 
 function updateSettingsUI() {
+  const rv = document.getElementById('reviewRecipesToggle');
+  if (rv) rv.classList.toggle('on', settings.reviewRecipes !== false);
   document.getElementById('sinkCheckedToggle').classList.toggle('on', settings.sinkChecked);
   document.getElementById('darkModeToggle').classList.toggle('on', settings.darkMode);
+}
+
+function toggleReviewRecipes() {
+  settings.reviewRecipes = settings.reviewRecipes === false;
+  saveSettings();
+  updateSettingsUI();
 }
 
 function toggleSinkChecked() {
@@ -2635,7 +2690,7 @@ document.getElementById('clearModal').addEventListener('click', (e) => {
 
 // One-time migration: re-parse stored recipe ingredients through the new parser
 function migrateRecipes() {
-  const PARSER_VERSION = 12;  // bump this number when parser improves
+  const PARSER_VERSION = 14;  // bump this number when parser improves
   try {
     const currentVersion = parseInt(localStorage.getItem('parserVersion') || '0');
     if (currentVersion >= PARSER_VERSION) return;
@@ -2645,6 +2700,8 @@ function migrateRecipes() {
       if (!recipe.ingredients) return;
       recipe.ingredients = recipe.ingredients
         .map(ing => {
+          // New-style ingredient: re-run the current parser on the original line, then re-apply fixes
+          if (ing.raw) return storedIngredient(ingredientFromRaw(ing.raw, ing.fix));
           let name = ing.name || '';
           let qty = ing.qty || '';
 
@@ -2686,7 +2743,7 @@ function migrateRecipes() {
 
           return { name, qty, category };
         })
-        .filter(ing => ing.name && ing.name.length >= 2 && !shouldExcludeIngredient(ing.name) && !isJustUnit(ing.name));
+        .filter(ing => ing.raw || (ing.name && ing.name.length >= 2 && !shouldExcludeIngredient(ing.name) && !isJustUnit(ing.name)));
       changed = true;
     });
 
@@ -2716,7 +2773,7 @@ const appReady = new Promise(r => { appReadyResolve = r; });
 window.appReady = appReady;
 
 // Settings that stay per-device and are never synced
-const LOCAL_ONLY_SETTINGS = ['darkMode', 'sinkChecked'];
+const LOCAL_ONLY_SETTINGS = ['darkMode', 'sinkChecked', 'reviewRecipes'];
 
 var applyingRemote = false;  // var: save functions can run before this line executes
 function notifyCloud() {
@@ -2931,7 +2988,9 @@ async function startup() {
 
   render();
   renderRecipes();
+  setupReviewHandlers();
   appReadyResolve();
+  handleShareLaunch();
 }
 
 startup();

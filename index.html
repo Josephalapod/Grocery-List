@@ -34,6 +34,10 @@
     <span>Sync &amp; household</span>
     <span style="font-size:16px;">☁</span>
   </div>
+  <div class="settings-item" onclick="toggleReviewRecipes()">
+    <span>Review recipes before adding</span>
+    <span class="toggle" id="reviewRecipesToggle"></span>
+  </div>
   <div class="settings-item" onclick="toggleSinkChecked()">
     <span>Move checked to "In Cart"</span>
     <span class="toggle" id="sinkCheckedToggle"></span>
@@ -94,6 +98,13 @@
       <button class="btn-danger" onclick="clearAll()">Clear Everything</button>
     </div>
   </div>
+</div>
+
+<!-- Recipe review sheet -->
+<div class="sheet-overlay" id="reviewOverlay"></div>
+<div class="sheet review-sheet" id="reviewSheet">
+  <div class="sheet-handle"></div>
+  <div id="reviewBody"></div>
 </div>
 
 <!-- Sync sheet -->

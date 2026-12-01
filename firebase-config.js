@@ -1,5 +1,6 @@
-// Firebase connection settings for sync.
+// App connection settings: Firebase (sync) and the recipe proxy.
 //
+// FIREBASE_CONFIG — for sync.
 // Paste the firebaseConfig values from the Firebase console here:
 // Project settings (gear icon) → General → Your apps → SDK setup and configuration → Config.
 // Leave it as null to keep the app local-only.
@@ -26,3 +27,7 @@ window.FIREBASE_CONFIG = {
   appId: "1:123456789012:web:abc123def456"
 };
 */
+
+// RECIPE_PROXY — your Cloudflare Worker address, for fetching recipes reliably.
+// Leave as null to use the free public proxies only.
+window.RECIPE_PROXY = "https://grocery-recipe-proxy.josephalapodmolluskon.workers.dev";
