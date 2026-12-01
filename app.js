@@ -1,4 +1,4 @@
-const APP_VERSION = 'v1.8.1';
+const APP_VERSION = 'v1.9.0';
 
 const CATEGORIES = [
   { id: 'produce', name: 'Produce', color: '#3B9E3F', defaults: ['Bananas', 'Apples', 'Spinach', 'Tomatoes', 'Onions'] },
@@ -2141,31 +2141,9 @@ function normalizeUnit(unit) {
 // Build a single item row (checkbox, name, qty, delete, recipe tags) for a given category
 function buildItemRow(item, cat, container) {
   const row = document.createElement('div');
-  row.className = 'item-row' + (item.checked ? ' checked' : '') + (item.usedBy && item.usedBy.length > 0 ? ' has-tags' : '');
+  row.className = 'item-row' + (item.checked ? ' checked' : '');
 
-  // Checkbox
-  const label = document.createElement('label');
-  label.className = 'checkbox-wrap';
-  label.style.setProperty('--cat-color', cat.color);
-  const cb = document.createElement('input');
-  cb.type = 'checkbox';
-  cb.checked = item.checked;
-  const checkmark = document.createElement('div');
-  checkmark.className = 'checkmark';
-  checkmark.innerHTML = '<svg viewBox="0 0 16 16"><polyline points="3.5 8 6.5 11.5 12.5 4.5"/></svg>';
-  label.appendChild(cb);
-  label.appendChild(checkmark);
-  row.appendChild(label);
-
-  // Item name
-  const nameSpan = document.createElement('span');
-  nameSpan.className = 'item-name';
-  nameSpan.textContent = item.name;
-  nameSpan.title = 'Tap to rename, move, or mark as staple';
-  nameSpan.onclick = (e) => { e.stopPropagation(); openItemSheet(item, cat); };
-  row.appendChild(nameSpan);
-
-  // Qty input — shows the purchase quantity; the recipe amount goes in the fine print below
+  // Qty box — the purchase quantity; the recipe amount goes in the fine print
   const pq = purchaseQty(item, cat.id);
   const qtyInput = document.createElement('input');
   qtyInput.className = 'item-qty';
@@ -2173,20 +2151,103 @@ function buildItemRow(item, cat, container) {
   qtyInput.inputMode = 'text';
   qtyInput.placeholder = 'qty';
   qtyInput.value = pq.buy;
+  qtyInput.setAttribute('aria-label', `Quantity of ${item.name}`);
   qtyInput.title = pq.need ? `Recipe needs ${pq.need}` : '';
   row.appendChild(qtyInput);
+
+  // Name + fine print
+  const body = document.createElement('div');
+  body.className = 'item-body';
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'item-name';
+  nameSpan.textContent = item.name;
+  nameSpan.title = 'Tap to rename, move, or mark as staple';
+  nameSpan.onclick = (e) => { e.stopPropagation(); openItemSheet(item, cat); };
+  body.appendChild(nameSpan);
+
+  const used = item.usedBy || [];
+  if (pq.need || used.length) {
+    const sub = document.createElement('div');
+    sub.className = 'item-sub';
+    if (pq.need) {
+      const needEl = document.createElement('span');
+      needEl.className = 'item-need';
+      needEl.textContent = `needs ${pq.need}`;
+      sub.appendChild(needEl);
+    }
+    if (used.length) {
+      const tagsWrap = document.createElement('div');
+      tagsWrap.className = 'recipe-tags-wrap';
+      used.forEach(r => {
+        const tag = document.createElement('a');
+        tag.className = 'recipe-tag';
+        tag.href = r.url;
+        tag.target = '_blank';
+        tag.rel = 'noopener';
+        tag.textContent = r.title;
+        tag.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); window.open(r.url, '_blank'); });
+        tagsWrap.appendChild(tag);
+      });
+      if (used.length === 1) {
+        sub.appendChild(tagsWrap);
+      } else {
+        // Several recipes: show a count; tap to see them
+        const summary = document.createElement('button');
+        summary.className = 'recipe-summary';
+        summary.type = 'button';
+        summary.textContent = `${used.length} recipes`;
+        summary.setAttribute('aria-expanded', 'false');
+        summary.onclick = (e) => {
+          e.stopPropagation();
+          const open = !tagsWrap.classList.contains('open');
+          tagsWrap.classList.toggle('open', open);
+          summary.setAttribute('aria-expanded', String(open));
+        };
+        tagsWrap.classList.add('collapsible');
+        sub.appendChild(summary);
+        body.appendChild(sub);
+        body.appendChild(tagsWrap);
+      }
+    }
+    if (!sub.parentNode) body.appendChild(sub);
+  }
+  row.appendChild(body);
 
   // Delete button
   const delBtn = document.createElement('button');
   delBtn.className = 'item-delete';
-  delBtn.setAttribute('aria-label', 'Delete');
-  delBtn.textContent = '×';
+  delBtn.setAttribute('aria-label', `Delete ${item.name}`);
+  delBtn.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>';
   row.appendChild(delBtn);
 
+  // Checkbox (right side, category color)
+  const label = document.createElement('label');
+  label.className = 'checkbox-wrap';
+  label.style.setProperty('--cat-color', cat.color);
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.checked = item.checked;
+  cb.setAttribute('aria-label', `${item.name} in cart`);
+  const checkmark = document.createElement('div');
+  checkmark.className = 'checkmark';
+  checkmark.innerHTML = '<svg viewBox="0 0 16 16"><polyline points="3.5 8 6.5 11.5 12.5 4.5"/></svg>';
+  label.appendChild(cb);
+  label.appendChild(checkmark);
+  row.appendChild(label);
+
   cb.onchange = (e) => {
-    item.checked = e.target.checked;
+    // A sync update may have replaced the item since this row was drawn — use the live copy
+    let live = item;
+    if (item.id) {
+      for (const c of CATEGORIES) { const f = (state[c.id] || []).find(i => i.id === item.id); if (f) { live = f; break; } }
+    }
+    live.checked = e.target.checked;
     saveState();
-    render();
+    // Let the check animation show before the row moves to the other tab
+    const moves = currentView === 'cart' || settings.sinkChecked;
+    if (moves) { row.classList.add('leaving'); setTimeout(render, 220); }
+    else if (live !== item) render();
+    else { row.classList.toggle('checked', live.checked); updateProgress(); }
   };
   qtyInput.onchange = (e) => {
     const v = e.target.value.trim();
@@ -2203,81 +2264,53 @@ function buildItemRow(item, cat, container) {
     }
   };
   delBtn.onclick = () => {
-    const arr = state[cat.id];
-    const i = arr.indexOf(item);
+    const arr = state[cat.id] || [];
+    let i = arr.indexOf(item);
+    if (i === -1 && item.id) i = arr.findIndex(x => x.id === item.id);
     if (i !== -1) arr.splice(i, 1);
     saveState();
     render();
   };
 
   container.appendChild(row);
+}
 
-  // Recipe tags + "needs X" fine print
-  if (item.usedBy && item.usedBy.length > 0) {
-    const tagsDiv = document.createElement('div');
-    tagsDiv.className = 'item-recipes';
-    if (pq.need) {
-      const needEl = document.createElement('p');
-      needEl.className = 'item-need';
-      needEl.textContent = `needs ${pq.need}`;
-      tagsDiv.appendChild(needEl);
-    }
-    const summary = document.createElement('p');
-    summary.className = 'recipe-summary';
-    const count = item.usedBy.length;
-    summary.textContent = `Used in ${count} recipe${count > 1 ? 's' : ''} ▸`;
-    tagsDiv.appendChild(summary);
-    const expanded = document.createElement('div');
-    expanded.className = 'recipe-tags-expanded';
-    const tagsWrap = document.createElement('div');
-    tagsWrap.className = 'recipe-tags-wrap';
-    item.usedBy.forEach(r => {
-      const tag = document.createElement('a');
-      tag.className = 'recipe-tag';
-      tag.href = r.url;
-      tag.target = '_blank';
-      tag.rel = 'noopener';
-      tag.textContent = r.title;
-      tag.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); window.open(r.url, '_blank'); });
-      tagsWrap.appendChild(tag);
-    });
-    expanded.appendChild(tagsWrap);
-    const collapseLink = document.createElement('p');
-    collapseLink.className = 'recipe-collapse';
-    collapseLink.textContent = '▴ collapse';
-    expanded.appendChild(collapseLink);
-    tagsDiv.appendChild(expanded);
-    summary.onclick = () => { summary.style.display = 'none'; expanded.classList.add('open'); };
-    collapseLink.onclick = () => { expanded.classList.remove('open'); summary.style.display = ''; };
-    container.appendChild(tagsDiv);
-  }
+let firstRenderDone = false;
+// Open/close a section in place — no list rebuild, so nothing flashes
+function toggleSection(id, header, container) {
+  collapsed[id] = !collapsed[id];
+  header.classList.toggle('collapsed', !!collapsed[id]);
+  container.classList.toggle('hidden', !!collapsed[id]);
 }
 
 function render() {
   const app = document.getElementById('app');
   app.innerHTML = '';
+  app.classList.toggle('list-intro', !firstRenderDone);
+  if (!firstRenderDone) { firstRenderDone = true; setTimeout(() => app.classList.remove('list-intro'), 700); }
 
   const cats = orderedCategories();
-  const checkedBucket = [];  // collect all checked items for the bottom section
+  const cartView = currentView === 'cart';
+  let shownSections = 0;
 
   cats.forEach((cat, catPos) => {
     const allItems = state[cat.id] || [];
-    // When the setting is on, checked items move to a "Checked" section at the bottom
+    // List tab: everything (or only unchecked when "Hide checked" is on). In cart tab: only checked.
     let items = allItems;
-    if (settings.sinkChecked) {
-      items = allItems.filter(i => !i.checked);
-      allItems.forEach(i => { if (i.checked) checkedBucket.push({ item: i, cat }); });
-    }
+    if (cartView) items = allItems.filter(i => i.checked);
+    else if (settings.sinkChecked) items = allItems.filter(i => !i.checked);
+    if (cartView && items.length === 0) return;
+    shownSections++;
     const checkedCount = allItems.filter(i => i.checked).length;
-    const isCollapsed = collapsed[cat.id];
+    const isCollapsed = collapsed[(cartView ? 'cart:' : '') + cat.id];
 
     const section = document.createElement('div');
     section.className = 'category';
 
-    // Header
+    // Header — a soft tinted bar in the category's color
     const header = document.createElement('div');
     header.className = 'cat-header' + (isCollapsed ? ' collapsed' : '');
-    header.style.background = `linear-gradient(135deg, ${cat.color}, ${adjustColor(cat.color, -20)})`;
+    header.style.setProperty('--cat', cat.color);
 
     // Reorder buttons
     const reorder = document.createElement('div');
@@ -2305,26 +2338,29 @@ function render() {
     const meta = document.createElement('div');
     meta.className = 'cat-meta';
     meta.innerHTML = `
-      <span class="cat-count">${allItems.length > 0 ? checkedCount + '/' + allItems.length : ''}</span>
-      <span class="cat-chevron">▾</span>
+      <span class="cat-count">${cartView ? items.length : (allItems.length > 0 ? checkedCount + '/' + allItems.length : '')}</span>
+      <svg class="cat-chevron" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
     `;
 
     header.appendChild(headerLeft);
     header.appendChild(meta);
 
-    header.onclick = () => {
-      collapsed[cat.id] = !collapsed[cat.id];
-      render();
-    };
     section.appendChild(header);
 
     // Items container
     const container = document.createElement('div');
     container.className = 'cat-items' + (isCollapsed ? ' hidden' : '');
+    header.onclick = () => toggleSection((cartView ? 'cart:' : '') + cat.id, header, container);
 
     items.forEach((item) => {
       buildItemRow(item, cat, container);
     });
+
+    if (cartView) {
+      section.appendChild(container);
+      app.appendChild(section);
+      return;
+    }
 
     // Add item row
     const addRow = document.createElement('div');
@@ -2385,40 +2421,11 @@ function render() {
     app.appendChild(section);
   });
 
-  // "Checked" section at the very bottom — collects all checked items across categories
-  if (settings.sinkChecked && checkedBucket.length > 0) {
-    const section = document.createElement('div');
-    section.className = 'category';
-
-    const isCollapsed = collapsed['__checked__'];
-    const header = document.createElement('div');
-    header.className = 'cat-header checked-header' + (isCollapsed ? ' collapsed' : '');
-    header.style.background = 'linear-gradient(135deg, #8A8D94, #6E7178)';
-
-    const headerLeft = document.createElement('div');
-    headerLeft.style.cssText = 'display:flex;align-items:center;flex:1;';
-    const h2 = document.createElement('h2');
-    h2.textContent = '✓ In Cart';
-    headerLeft.appendChild(h2);
-
-    const meta = document.createElement('div');
-    meta.className = 'cat-meta';
-    meta.innerHTML = `<span class="cat-count">${checkedBucket.length}</span><span class="cat-chevron">▾</span>`;
-
-    header.appendChild(headerLeft);
-    header.appendChild(meta);
-    header.onclick = () => { collapsed['__checked__'] = !collapsed['__checked__']; render(); };
-    section.appendChild(header);
-
-    const container = document.createElement('div');
-    container.className = 'cat-items' + (isCollapsed ? ' hidden' : '');
-
-    checkedBucket.forEach(entry => {
-      buildItemRow(entry.item, entry.cat, container);
-    });
-
-    section.appendChild(container);
-    app.appendChild(section);
+  if (cartView && shownSections === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'view-empty';
+    empty.textContent = 'Nothing in your cart yet. Check items off on the List tab and they show up here.';
+    app.appendChild(empty);
   }
 
   updateProgress();
@@ -2435,10 +2442,14 @@ function updateProgress() {
 
   const pct = total > 0 ? (checked / total * 100) : 0;
   document.getElementById('progressFill').style.width = pct + '%';
+  const activeRecipes = recipes.filter(r => r.active).length;
+  const recipeNote = activeRecipes ? ` · ${activeRecipes} recipe${activeRecipes > 1 ? 's' : ''}` : '';
   document.getElementById('progressText').textContent =
     total === 0 ? 'No items yet' :
-    checked === total ? `All done! ${total} items ✓` :
-    `${checked} of ${total} items`;
+    checked === total ? `All done! ${total} items` + recipeNote :
+    `${checked} of ${total} in cart` + recipeNote;
+  const badge = document.getElementById('cartBadge');
+  if (badge) badge.textContent = checked ? ` · ${checked}` : '';
 }
 
 function uncheckAll() {
@@ -2454,25 +2465,45 @@ function toggleCollapseAll() {
   allCollapsed = !allCollapsed;
   CATEGORIES.forEach(cat => {
     collapsed[cat.id] = allCollapsed;
+    collapsed['cart:' + cat.id] = allCollapsed;
   });
   recipesCollapsed = allCollapsed;
   render();
   renderRecipes();
 }
 
-// --- Settings menu ---
+// --- Views (bottom tabs) ---
+const VIEW_TITLES = { list: 'Groceries', recipes: 'Recipes', cart: 'In cart', settings: 'Settings' };
+let currentView = 'list';
+try { const v = sessionStorage.getItem('groceryView'); if (VIEW_TITLES[v]) currentView = v; } catch (e) {}
+
+function setView(view) {
+  if (!VIEW_TITLES[view]) view = 'list';
+  const changed = view !== currentView;
+  currentView = view;
+  try { sessionStorage.setItem('groceryView', view); } catch (e) {}
+  document.body.dataset.view = view;
+  document.getElementById('viewTitle').textContent = VIEW_TITLES[view];
+  document.querySelectorAll('.tabbar .tab').forEach(t => {
+    const on = t.dataset.view === view;
+    t.classList.toggle('active', on);
+    if (on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
+  });
+  if (view === 'recipes') { recipesCollapsed = false; renderRecipes(); }
+  if (view === 'settings') updateSettingsUI();
+  if (view === 'list' || view === 'cart') render();
+  if (changed) window.scrollTo(0, 0);
+}
+
+// Kept for older callers: opens/closes the Settings tab
 function toggleSettings() {
-  const menu = document.getElementById('settingsMenu');
-  const overlay = document.getElementById('settingsOverlay');
-  const isOpen = menu.classList.contains('open');
-  if (isOpen) {
-    menu.classList.remove('open');
-    overlay.classList.remove('open');
-  } else {
-    menu.classList.add('open');
-    overlay.classList.add('open');
-    updateSettingsUI();
-  }
+  setView(currentView === 'settings' ? 'list' : 'settings');
+}
+
+function applyTheme() {
+  document.body.classList.toggle('dark', !!settings.darkMode);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', settings.darkMode ? '#141518' : '#FFFFFF');
 }
 
 function updateSettingsUI() {
@@ -2498,7 +2529,7 @@ function toggleSinkChecked() {
 function toggleDarkMode() {
   settings.darkMode = !settings.darkMode;
   saveSettings();
-  document.body.classList.toggle('dark', settings.darkMode);
+  applyTheme();
   updateSettingsUI();
 }
 
@@ -2619,7 +2650,6 @@ function buildListText() {
 async function shareList() {
   const text = buildListText();
   if (!text) { showToast('Nothing left to buy!'); return; }
-  toggleSettings();
   try {
     if (navigator.share) {
       await navigator.share({ title: 'Grocery List', text });
@@ -2926,7 +2956,7 @@ async function startup() {
   await openIDB();
 
   // Apply dark mode immediately to avoid a flash
-  if (settings.darkMode) document.body.classList.add('dark');
+  applyTheme();
 
   // Ask the browser to make storage persistent (never auto-evict our data)
   try {
@@ -2965,7 +2995,7 @@ async function startup() {
       if (idbSettings) {
         localStorage.setItem('grocerySettings', idbSettings);
         settings = loadSettings();
-        document.body.classList.toggle('dark', !!settings.darkMode);
+        applyTheme();
       }
     }
   } catch(e) {}
@@ -2986,8 +3016,8 @@ async function startup() {
     rebuildGroceryList();
   }
 
-  render();
   renderRecipes();
+  setView(currentView);   // renders the list too
   setupReviewHandlers();
   appReadyResolve();
   handleShareLaunch();
@@ -3031,7 +3061,7 @@ function showUpdateBanner(reg) {
   if (document.getElementById('updateBanner')) return;
   const banner = document.createElement('div');
   banner.id = 'updateBanner';
-  banner.style.cssText = 'position:fixed;bottom:0;left:0;right:0;z-index:300;background:linear-gradient(135deg,#2D6A2E,#1B4B1C);color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 -2px 16px rgba(0,0,0,0.2);font-family:inherit;';
+  banner.style.cssText = 'position:fixed;bottom:calc(64px + env(safe-area-inset-bottom));left:0;right:0;z-index:300;background:#2F6F4E;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 -2px 16px rgba(0,0,0,0.2);font-family:inherit;';
   banner.innerHTML = '<span style="font-size:14px;font-weight:500;">A new version is available</span>';
   const btn = document.createElement('button');
   btn.textContent = 'Update';

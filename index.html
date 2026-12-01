@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#2D6A2E">
+<meta name="theme-color" content="#FFFFFF">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
@@ -13,33 +13,41 @@
 <link rel="apple-touch-icon" href="icon-192.png">
 <title>Grocery List</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,500;0,9..40,700;1,9..40,300&family=Instrument+Serif&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 
-<div class="header">
-  <h1>🛒 Grocery List</h1>
-  <div class="header-actions">
-    <button class="header-btn" onclick="toggleCollapseAll()" title="Collapse/expand all">▤</button>
-    <button class="header-btn" onclick="uncheckAll()" title="Uncheck all">↩</button>
-    <button class="header-btn" onclick="showClearModal()" title="Clear all">🗑</button>
-    <button class="header-btn" onclick="toggleSettings()" title="Settings">⚙</button>
+<header class="topbar">
+  <div class="topbar-row">
+    <div class="topbar-titles">
+      <h1 id="viewTitle">Groceries</h1>
+      <div class="topbar-sub"><span id="progressText">No items yet</span><span id="syncStatus" class="sync-status" onclick="openSyncSheet()"></span></div>
+    </div>
+    <div class="header-actions">
+      <button class="icon-btn" onclick="toggleCollapseAll()" aria-label="Collapse or expand all sections" title="Collapse / expand all"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 15 12 20 17 15"></polyline><polyline points="7 9 12 4 17 9"></polyline></svg></button>
+      <button class="icon-btn" onclick="uncheckAll()" aria-label="Uncheck all items" title="Uncheck all"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"></path><polyline points="3 4 3 9 8 9"></polyline></svg></button>
+      <button class="icon-btn" onclick="showClearModal()" aria-label="Clear the list" title="Clear list"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 20 7"></polyline><path d="M6 7l1 13h10l1-13"></path><path d="M9 7V4h6v3"></path></svg></button>
+    </div>
   </div>
-</div>
+  <div class="progress-bar-track"><div class="progress-bar-fill" id="progressFill"></div></div>
+</header>
 
-<div class="settings-overlay" id="settingsOverlay" onclick="toggleSettings()"></div>
-<div class="settings-menu" id="settingsMenu">
+<main class="views">
+  <div id="recipesSection"></div>
+  <div id="app"></div>
+  <section class="settings-page" id="settingsMenu">
+    <div class="settings-group">
   <div class="settings-item" onclick="openSyncSheet()">
     <span>Sync &amp; household</span>
-    <span style="font-size:16px;">☁</span>
+    <span class="settings-icon"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg></span>
   </div>
   <div class="settings-item" onclick="toggleReviewRecipes()">
     <span>Review recipes before adding</span>
     <span class="toggle" id="reviewRecipesToggle"></span>
   </div>
   <div class="settings-item" onclick="toggleSinkChecked()">
-    <span>Move checked to "In Cart"</span>
+    <span>Hide checked items from List<small>They stay in the In cart tab</small></span>
     <span class="toggle" id="sinkCheckedToggle"></span>
   </div>
   <div class="settings-item" onclick="toggleDarkMode()">
@@ -48,24 +56,23 @@
   </div>
   <div class="settings-item" onclick="shareList()">
     <span>Share / copy list</span>
-    <span style="font-size:16px;">↗</span>
+    <span class="settings-icon"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg></span>
   </div>
   <div class="settings-item" onclick="checkForUpdates()">
     <span>Check for updates</span>
     <span id="updateCheckStatus" style="font-size:11px;color:var(--text-muted);"></span>
   </div>
-</div>
+    </div>
+    <div class="settings-version">Grocery List <span id="appVersion"></span></div>
+  </section>
+</main>
 
-<div class="progress-wrap">
-  <div class="progress-bar-track">
-    <div class="progress-bar-fill" id="progressFill"></div>
-  </div>
-  <div class="progress-text"><span id="progressText">0 of 0 items</span><span id="appVersion" style="float: right; opacity: 0.5; font-size: 10px;"></span><span id="syncStatus" class="sync-status" onclick="openSyncSheet()"></span></div>
-</div>
-
-<div id="recipesSection"></div>
-
-<div id="app"></div>
+<nav class="tabbar" aria-label="Main">
+  <button class="tab" data-view="list" onclick="setView('list')"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="9" y1="6" x2="20" y2="6"></line><line x1="9" y1="12" x2="20" y2="12"></line><line x1="9" y1="18" x2="20" y2="18"></line><circle cx="4.5" cy="6" r="1"></circle><circle cx="4.5" cy="12" r="1"></circle><circle cx="4.5" cy="18" r="1"></circle></svg><span>List</span></button>
+  <button class="tab" data-view="recipes" onclick="setView('recipes')"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5V5a2 2 0 0 1 2-2h13v15H6.5A2.5 2.5 0 0 0 4 20.5 2.5 2.5 0 0 0 6.5 23H19"></path></svg><span>Recipes</span></button>
+  <button class="tab" data-view="cart" onclick="setView('cart')"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="20" r="1.5"></circle><circle cx="18" cy="20" r="1.5"></circle><path d="M2 3h3l2.6 12.4a1 1 0 0 0 1 .8h9.7a1 1 0 0 0 1-.8L21 7H6"></path></svg><span>In cart<b class="tab-badge" id="cartBadge"></b></span></button>
+  <button class="tab" data-view="settings" onclick="setView('settings')"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg><span>Settings</span></button>
+</nav>
 
 <!-- Item editor sheet (rename / move / staple) -->
 <div class="sheet-overlay" id="itemSheetOverlay" onclick="closeItemSheet()"></div>
