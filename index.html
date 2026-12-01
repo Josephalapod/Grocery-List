@@ -30,6 +30,10 @@
 
 <div class="settings-overlay" id="settingsOverlay" onclick="toggleSettings()"></div>
 <div class="settings-menu" id="settingsMenu">
+  <div class="settings-item" onclick="openSyncSheet()">
+    <span>Sync &amp; household</span>
+    <span style="font-size:16px;">☁</span>
+  </div>
   <div class="settings-item" onclick="toggleSinkChecked()">
     <span>Move checked to "In Cart"</span>
     <span class="toggle" id="sinkCheckedToggle"></span>
@@ -52,7 +56,7 @@
   <div class="progress-bar-track">
     <div class="progress-bar-fill" id="progressFill"></div>
   </div>
-  <div class="progress-text"><span id="progressText">0 of 0 items</span><span id="appVersion" style="float: right; opacity: 0.5; font-size: 10px;"></span></div>
+  <div class="progress-text"><span id="progressText">0 of 0 items</span><span id="appVersion" style="float: right; opacity: 0.5; font-size: 10px;"></span><span id="syncStatus" class="sync-status" onclick="openSyncSheet()"></span></div>
 </div>
 
 <div id="recipesSection"></div>
@@ -92,6 +96,19 @@
   </div>
 </div>
 
+<!-- Sync sheet -->
+<div class="sheet-overlay" id="syncOverlay" onclick="closeSyncSheet()"></div>
+<div class="sheet" id="syncSheet">
+  <div class="sheet-handle"></div>
+  <div class="sync-head">
+    <div class="sync-title">Sync &amp; household</div>
+    <button class="sync-close" onclick="closeSyncSheet()" aria-label="Close">×</button>
+  </div>
+  <div id="syncBody"></div>
+</div>
+
+<script src="firebase-config.js"></script>
 <script src="app.js"></script>
+<script type="module" src="sync.js"></script>
 </body>
 </html>

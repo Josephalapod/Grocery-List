@@ -1,4 +1,4 @@
-const APP_VERSION = 'v1.6.2';
+const APP_VERSION = 'v1.7.0';
 
 const CATEGORIES = [
   { id: 'produce', name: 'Produce', color: '#3B9E3F', defaults: ['Bananas', 'Apples', 'Spinach', 'Tomatoes', 'Onions'] },
@@ -43,6 +43,7 @@ function saveSettings() {
   const json = JSON.stringify(settings);
   try { localStorage.setItem('grocerySettings', json); } catch(e) {}
   if (typeof idbSet === 'function') idbSet('grocerySettings', json);
+  notifyCloud();
 }
 
 // Multiply a quantity string by a factor: "1 ½ cup" × 2 → "3 cup", "4" × 0.5 → "2"
@@ -150,6 +151,7 @@ function initState() {
 
 function saveState() {
   durableSet('groceryList', JSON.stringify(state));
+  notifyCloud();
 }
 
 function uid() {
@@ -170,6 +172,7 @@ function loadRecipes() {
 
 function saveRecipes() {
   durableSet('groceryRecipes', JSON.stringify(recipes));
+  notifyCloud();
 }
 
 function getDomain(url) {
@@ -2700,6 +2703,167 @@ function migrateRecipes() {
   }
 }
 
+
+// ============================================================
+// CLOUD SYNC — shared helpers (the Firebase connection lives in sync.js)
+// ============================================================
+// The cloud copy is one document: { items: {id: item}, recipes: {id: recipe}, settings: {...} }.
+// Changes are sent as field-level diffs, so two people checking different items at the
+// same time never overwrite each other.
+
+var appReadyResolve;
+const appReady = new Promise(r => { appReadyResolve = r; });
+window.appReady = appReady;
+
+// Settings that stay per-device and are never synced
+const LOCAL_ONLY_SETTINGS = ['darkMode', 'sinkChecked'];
+
+var applyingRemote = false;  // var: save functions can run before this line executes
+function notifyCloud() {
+  if (applyingRemote) return;
+  if (window.cloudSync && typeof window.cloudSync.schedulePush === 'function') window.cloudSync.schedulePush();
+}
+
+function isPlainObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+function clean(v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); }
+// JSON with sorted keys, so {a,b} and {b,a} compare equal (Firestore returns map keys sorted)
+function stableStr(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableStr).join(',') + ']';
+  if (isPlainObject(v)) return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stableStr(v[k])).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+// Local app data → cloud shape
+function cloudFromLocal() {
+  const items = {};
+  CATEGORIES.forEach(cat => {
+    (state[cat.id] || []).forEach((item, pos) => {
+      if (!item || !item.id) return;
+      items[item.id] = clean({ ...item, cat: cat.id, pos });
+    });
+  });
+  const recs = {};
+  recipes.forEach((r, pos) => {
+    if (!r) return;
+    if (!r.id) r.id = uid();
+    recs[r.id] = clean({ ...r, pos });
+  });
+  const st = {};
+  Object.keys(settings).forEach(k => {
+    if (LOCAL_ONLY_SETTINGS.includes(k)) return;
+    if (k === 'staples') { st.staples = {}; (settings.staples || []).forEach(x => { if (x) st.staples[x] = true; }); return; }
+    st[k] = clean(settings[k]);
+  });
+  return { items, recipes: recs, settings: st };
+}
+
+// Cloud shape → local app data (keeps this device's local-only settings)
+function localFromCloud(c) {
+  c = c || {};
+  const newState = {};
+  CATEGORIES.forEach(cat => { newState[cat.id] = []; });
+  const items = Object.entries(c.items || {})
+    .filter(([id, it]) => isPlainObject(it) && typeof it.name === 'string' && it.cat)
+    .map(([id, it]) => ({ ...it, id }));
+  items.sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
+  items.forEach(it => {
+    const cat = newState[it.cat] ? it.cat : 'pantry';
+    const { pos, cat: _c, ...rest } = it;
+    newState[cat].push(rest);
+  });
+
+  const newRecipes = Object.entries(c.recipes || {})
+    .filter(([id, r]) => isPlainObject(r) && typeof r.title === 'string' && Array.isArray(r.ingredients))
+    .map(([id, r]) => ({ ...r, id }))
+    .sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0))
+    .map(({ pos, ...rest }) => rest);
+
+  const cs = isPlainObject(c.settings) ? c.settings : {};
+  const newSettings = { ...cs };
+  newSettings.staples = Object.keys(cs.staples || {}).filter(k => cs.staples[k]);
+  LOCAL_ONLY_SETTINGS.forEach(k => { newSettings[k] = settings[k]; });
+  return { state: newState, recipes: newRecipes, settings: newSettings };
+}
+
+// Field-level diff: returns [[pathSegments, value]] where value === DELETE means remove.
+// Recurses into plain objects up to 3 levels (e.g. items → id → checked).
+const DELETE = { __delete__: true };
+window.SYNC_DELETE = DELETE;
+function diffCloud(base, cur, path = [], depth = 0) {
+  const out = [];
+  base = base || {};
+  const keys = new Set([...Object.keys(base), ...Object.keys(cur || {})]);
+  keys.forEach(k => {
+    const b = base[k], c = cur ? cur[k] : undefined;
+    const p = path.concat(k);
+    if (c === undefined) { if (b !== undefined) out.push([p, DELETE]); return; }
+    if (depth < 2 && isPlainObject(b) && isPlainObject(c)) { out.push(...diffCloud(b, c, p, depth + 1)); return; }
+    if (stableStr(b) !== stableStr(c)) out.push([p, c]);
+  });
+  return out;
+}
+
+// Apply a diff onto a cloud object. A change inside something the other side deleted is dropped.
+function applyCloudDiff(obj, diffs) {
+  const out = clean(obj || {});
+  diffs.forEach(([p, v]) => {
+    let t = out;
+    for (let i = 0; i < p.length - 1; i++) {
+      if (!isPlainObject(t[p[i]])) {
+        if (i >= 1) return;          // parent item/recipe was deleted elsewhere — skip
+        t[p[i]] = {};
+      }
+      t = t[p[i]];
+    }
+    const last = p[p.length - 1];
+    if (v === DELETE) delete t[last]; else t[last] = clean(v);
+  });
+  return out;
+}
+
+// Replace local data with data from the cloud, without echoing it back
+var pendingRemoteRender = false;
+function applyRemoteData(cloudObj) {
+  const next = localFromCloud(cloudObj);
+  const changed =
+    stableStr(next.state) !== stableStr(state) ||
+    stableStr(next.recipes) !== stableStr(recipes) ||
+    stableStr(next.settings) !== stableStr(settings);
+  if (!changed) return false;
+  applyingRemote = true;
+  try {
+    state = next.state; recipes = next.recipes; settings = next.settings;
+    saveState(); saveRecipes(); saveSettings();
+  } finally { applyingRemote = false; }
+  // Don't yank the screen out from under someone who is typing
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+    pendingRemoteRender = true;
+  } else {
+    render(); renderRecipes();
+  }
+  return true;
+}
+document.addEventListener('focusout', () => {
+  if (!pendingRemoteRender) return;
+  setTimeout(() => {
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return;
+    pendingRemoteRender = false;
+    render(); renderRecipes();
+  }, 150);
+});
+
+function closeSyncSheet() {
+  const o = document.getElementById('syncOverlay'), sh = document.getElementById('syncSheet');
+  if (o) o.classList.remove('open'); if (sh) sh.classList.remove('open');
+}
+
+// Placeholder until sync.js loads (or if it can't, e.g. first launch offline)
+function openSyncSheet() {
+  showToast(window.FIREBASE_CONFIG ? 'Sync is still loading — try again in a moment' : 'Sync isn’t set up yet');
+}
+
 // Startup — recover from IndexedDB if localStorage was cleared, then render
 async function startup() {
   await openIDB();
@@ -2767,6 +2931,7 @@ async function startup() {
 
   render();
   renderRecipes();
+  appReadyResolve();
 }
 
 startup();
